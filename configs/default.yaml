@@ -1,0 +1,48 @@
+# Default configuration for DLM Speculative Decoding experiments
+
+# Model configurations
+models:
+  drafter:
+    name: "Dream-org/Dream-v0-Base-7B"  # or "open-dcoder/open-dcoder-0.5B"
+    dtype: "float16"
+    device: "cuda:0"
+  verifier:
+    name: "Qwen/Qwen2.5-7B"  # or Qwen2.5-14B, Qwen2.5-32B
+    dtype: "float16"
+    device: "cuda:0"
+
+# Speculative decoding parameters
+speculative_decoding:
+  draft_length: 16          # L: number of tokens to draft
+  denoising_steps: 10       # D: number of DLM denoising steps
+  max_new_tokens: 256       # Maximum tokens to generate per prompt
+  verification_strategy: "greedy"  # "greedy" or "stochastic"
+  num_trajectories: 1       # Number of parallel draft trajectories (for STB/DBC)
+
+# DLM drafter parameters
+drafter:
+  temperature: 0.0          # Sampling temperature (0 = greedy)
+  top_k: 50                 # Top-k filtering
+  top_p: 1.0                # Top-p (nucleus) filtering
+  alg: "maskgit_plus"       # Confidence algorithm: maskgit_plus, topk_margin, entropy
+  alg_temp: 0.0             # Algorithm temperature for position selection
+  scheduler: "linear"       # Alpha scheduler: linear, cosine
+
+# POCS grid search parameters
+pocs:
+  draft_lengths: [4, 8, 16, 32, 64]
+  denoising_steps: [1, 2, 5, 10, 20, 50]
+  num_prompts: 50           # Number of prompts per (L, D) configuration
+  warmup_runs: 3            # Warmup iterations before measurement
+
+# Evaluation
+evaluation:
+  benchmarks: ["mt_bench", "humaneval", "gsm8k"]
+  num_samples: 100          # Number of samples per benchmark
+  seed: 42
+
+# Timing
+timing:
+  use_cuda_events: true
+  warmup_runs: 3
+  num_repeats: 1            # Number of repeats for timing average
