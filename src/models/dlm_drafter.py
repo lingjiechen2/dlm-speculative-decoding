@@ -14,6 +14,10 @@ from typing import Optional
 import torch
 from transformers import AutoModelForMaskedLM, AutoTokenizer, PreTrainedModel, PreTrainedTokenizer
 
+# Register Dream model classes with HuggingFace Auto classes so that
+# AutoModelForMaskedLM.from_pretrained() can load Dream checkpoints.
+import dllm.pipelines.dream.models  # noqa: F401
+
 from dllm.core.samplers.base import BaseSamplerOutput
 from dllm.core.schedulers.alpha import (
     BaseAlphaScheduler,
@@ -61,7 +65,7 @@ class DLMDrafter:
         model_name: str = "Dream-org/Dream-v0-Base-7B",
         device: str = "cuda:0",
         dtype: str = "float16",
-        scheduler_name: str = "linear",
+        scheduler_name: str = "LinearAlphaScheduler",
         temperature: float = 0.0,
         top_k: int = 50,
         top_p: float = 1.0,
@@ -77,14 +81,16 @@ class DLMDrafter:
         self.alg_temp = alg_temp
         self.model_name = model_name
 
-        # Load model and tokenizer
+        # Load model and tokenizer.
+        # Note: dllm registers DreamConfig with AutoModelForMaskedLM, so we
+        # must NOT use trust_remote_code=True (which would download a
+        # separate DreamConfig from the Hub, causing class mismatch).
         self.tokenizer: PreTrainedTokenizer = AutoTokenizer.from_pretrained(
             model_name, trust_remote_code=True
         )
         self.model: PreTrainedModel = AutoModelForMaskedLM.from_pretrained(
             model_name,
             torch_dtype=self.dtype,
-            trust_remote_code=True,
         ).to(device)
         self.model.eval()
 

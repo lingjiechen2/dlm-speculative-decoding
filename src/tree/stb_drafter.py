@@ -20,95 +20,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
-import torch.distributions as dists
 import torch.nn.functional as F
 
+from dllm.core.samplers.utils import get_num_transfer_tokens
+from dllm.core.schedulers.alpha import BaseAlphaScheduler, LinearAlphaScheduler
+from dllm.pipelines.dream.sampler import sample_tokens
+
 from src.tree.prefix_tree import PrefixTree
-
-
-# ------------------------------------------------------------------
-# Helper: sample tokens (mirrors dllm's sample_tokens)
-# ------------------------------------------------------------------
-
-def _sample_tokens(
-    logits: torch.Tensor,
-    temperature: float = 1.0,
-    top_k: int | None = None,
-    top_p: float | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Sample token IDs and confidences from logits.
-
-    Args:
-        logits: ``[*, vocab_size]`` unnormalized logits.
-        temperature: Sampling temperature.  0 => greedy argmax.
-        top_k: Restrict to top-k logits before softmax.
-        top_p: Restrict to smallest set whose cumulative prob >= top_p.
-
-    Returns:
-        confidence: ``[*]`` probability of the sampled token.
-        tokens: ``[*]`` sampled token IDs.
-    """
-    if temperature > 0:
-        logits = logits / temperature
-
-    if top_k is not None and top_k > 0:
-        top_k = min(top_k, logits.size(-1))
-        vals, _ = torch.topk(logits, top_k, dim=-1)
-        threshold = vals[..., -1].unsqueeze(-1)
-        logits = logits.masked_fill(logits < threshold, -float("inf"))
-
-    if top_p is not None and top_p < 1.0:
-        sorted_logits, sorted_indices = torch.sort(logits, descending=True, dim=-1)
-        cumulative_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
-        # Remove tokens with cumulative probability above the threshold
-        sorted_mask = cumulative_probs - F.softmax(sorted_logits, dim=-1) >= top_p
-        sorted_logits[sorted_mask] = -float("inf")
-        # Scatter back to original ordering
-        logits = sorted_logits.scatter(-1, sorted_indices, sorted_logits)
-
-    probs = F.softmax(logits, dim=-1)
-
-    if temperature > 0:
-        try:
-            tokens = dists.Categorical(probs=probs).sample()
-            confidence = torch.gather(probs, -1, tokens.unsqueeze(-1)).squeeze(-1)
-        except Exception:
-            confidence, tokens = probs.max(dim=-1)
-    else:
-        confidence, tokens = probs.max(dim=-1)
-
-    return confidence, tokens
-
-
-# ------------------------------------------------------------------
-# Transfer schedule (mirrors dllm's get_num_transfer_tokens, simplified)
-# ------------------------------------------------------------------
-
-def _compute_transfer_schedule(
-    num_masked: int,
-    steps: int,
-    stochastic: bool = False,
-) -> list[int]:
-    """Compute how many tokens to unmask at each step (linear schedule).
-
-    Returns a list of length ``steps`` where entry *i* is the number of
-    tokens to commit at step *i*.  The sum equals ``num_masked``.
-    """
-    schedule: list[int] = []
-    remaining = num_masked
-    for step_idx in range(steps):
-        # Fraction of the remaining schedule
-        frac = (step_idx + 1) / steps
-        target = round(num_masked * frac)
-        already_committed = num_masked - remaining
-        to_commit = max(0, target - already_committed)
-        to_commit = min(to_commit, remaining)
-        schedule.append(to_commit)
-        remaining -= to_commit
-    # Distribute any leftovers to the last non-zero step.
-    if remaining > 0:
-        schedule[-1] += remaining
-    return schedule
 
 
 # ------------------------------------------------------------------
@@ -141,24 +59,29 @@ class STBDrafter:
     The drafter does NOT require any training — it leverages the stochastic
     nature of masked-diffusion denoising to produce diverse branches.
 
+    Note: STB requires a custom denoising loop (shared phase → branch phase)
+    that cannot be expressed as a single DreamSampler.infill() call. However,
+    it uses dllm's ``sample_tokens``, ``get_num_transfer_tokens``, and
+    ``BaseAlphaScheduler`` to stay consistent with the dllm backbone.
+
     Args:
         dlm_model: A pretrained DLM whose forward pass signature is
             ``model(input_ids, attention_mask, position_ids) -> output``
             with ``output.logits`` of shape ``[B, T, V]``.
         tokenizer: Tokenizer with ``mask_token_id`` and ``eos_token_id``.
-        scheduler: Optional alpha scheduler (used only for reference; the
-            drafter uses its own linear transfer schedule).
+        scheduler: Alpha scheduler for the transfer schedule. Defaults to
+            ``LinearAlphaScheduler`` (matching dllm's default).
     """
 
     def __init__(
         self,
         dlm_model: torch.nn.Module,
         tokenizer,
-        scheduler=None,
+        scheduler: BaseAlphaScheduler | None = None,
     ) -> None:
         self.model = dlm_model
         self.tokenizer = tokenizer
-        self.scheduler = scheduler
+        self.scheduler = scheduler or LinearAlphaScheduler()
         self.device = next(dlm_model.parameters()).device
 
     # ------------------------------------------------------------------
@@ -245,8 +168,17 @@ class STBDrafter:
         # Attention mask (1-D, all valid).
         attention_mask = torch.ones(1, total_len, dtype=torch.long, device=self.device)
 
-        # Transfer schedule for the full T steps.
-        schedule = _compute_transfer_schedule(L, T)
+        # Transfer schedule via dllm's get_num_transfer_tokens (scheduler-based).
+        # Note: get_num_transfer_tokens compacts zeros, so effective_steps <= T.
+        # We pad to length T so indexing by step is safe.
+        mask_index = (x == mask_token_id)  # [1, total_len]
+        num_transfer_tokens = get_num_transfer_tokens(
+            mask_index=mask_index, steps=T, scheduler=self.scheduler,
+        )  # [1, effective_steps]
+        effective_steps = num_transfer_tokens.size(1)
+        schedule = num_transfer_tokens[0].tolist()  # list of ints
+        if effective_steps < T:
+            schedule.extend([0] * (T - effective_steps))
 
         # ================================================================
         # Phase 1: Shared denoising (single batch element)
@@ -315,6 +247,9 @@ class STBDrafter:
         """Run one denoising step: forward pass, sample tokens, commit the
         ``n_commit`` most-confident masked positions for each batch element.
 
+        Uses dllm's ``sample_tokens`` for token sampling and confidence scoring,
+        matching the DreamSampler's maskgit_plus algorithm.
+
         Args:
             x: ``[B, T]`` current canvas.
             attention_mask: ``[B, T]`` attention mask.
@@ -339,10 +274,10 @@ class STBDrafter:
 
         mask_index = x == mask_token_id  # [B, T]
 
-        # Sample tokens at masked positions.
+        # Sample tokens at masked positions using dllm's sample_tokens.
         mask_logits = logits[mask_index]  # [total_masked, V]
-        confidence, x0 = _sample_tokens(
-            mask_logits, temperature=temperature, top_k=top_k, top_p=top_p
+        confidence, x0 = sample_tokens(
+            mask_logits, temperature=temperature, top_p=top_p, top_k=top_k
         )
 
         # Scatter confidence back to full canvas.
@@ -352,27 +287,17 @@ class STBDrafter:
         full_confidence[mask_index] = confidence
 
         # Commit top-confidence tokens per batch element.
+        # Build candidate canvas: mask positions filled with sampled tokens.
+        x_cand = torch.full_like(x, mask_token_id)
+        x_cand[mask_index] = x0.clone()
+
         for j in range(B):
             num_to_commit = min(n_commit, mask_index[j].sum().item())
             if num_to_commit <= 0:
                 continue
 
             _, transfer_indices = torch.topk(full_confidence[j], num_to_commit)
-
-            # Build candidate token tensor at masked positions.
-            x_cand = torch.full_like(x[j], mask_token_id)
-            x_cand[mask_index[j]] = x0[mask_index[:j].sum() + torch.arange(mask_index[j].sum(), device=x.device)].clone()
-
-            # Actually, we need to be more careful with indexing.
-            # Rebuild per-sample.
-            per_sample_mask = mask_index[j]
-            per_sample_count = per_sample_mask.sum().item()
-            # Offset into the flattened x0 vector.
-            offset = mask_index[:j].sum().item()
-            x_cand_j = torch.full_like(x[j], mask_token_id)
-            x_cand_j[per_sample_mask] = x0[offset: offset + per_sample_count]
-
-            x[j, transfer_indices] = x_cand_j[transfer_indices]
+            x[j, transfer_indices] = x_cand[j, transfer_indices]
 
         return x
 
@@ -425,7 +350,15 @@ class STBDrafter:
         x[0, prefix_len:] = mask_token_id
         attention_mask = torch.ones(1, total_len, dtype=torch.long, device=self.device)
 
-        schedule = _compute_transfer_schedule(L, T)
+        # Transfer schedule via dllm's get_num_transfer_tokens.
+        mask_idx = (x == mask_token_id)
+        num_transfer_tokens = get_num_transfer_tokens(
+            mask_index=mask_idx, steps=T, scheduler=self.scheduler,
+        )
+        effective_steps = num_transfer_tokens.size(1)
+        schedule = num_transfer_tokens[0].tolist()
+        if effective_steps < T:
+            schedule.extend([0] * (T - effective_steps))
 
         # Shared phase
         for step in range(shared_steps):
